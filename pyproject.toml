@@ -1,0 +1,24 @@
+[project]
+name = "watch-video"
+version = "1.0.0"
+description = "Agent skill that lets Claude Code and Codex watch local videos through frames and a local transcript"
+requires-python = ">=3.10"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.15",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["watch-video"]
+markers = ["whisper: runs the real whisper-ctranslate2 (set WATCH_VIDEO_TEST_WHISPER=1)"]
