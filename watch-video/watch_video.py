@@ -18,8 +18,10 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -332,7 +334,7 @@ def extract(video, out_dir, start, vf_select, ss=None, to=None, crop=None, prefi
     if len(times) != len(files):
         sys.exit(f"timestamp mismatch: {len(times)} times vs {len(files)} frames")
     result = []
-    for t, f in zip(times, files):
+    for t, f in zip(times, files, strict=True):
         dest = out_dir / f"{prefix}_{t:09.3f}s.jpg"
         f.replace(dest)
         result.append((t, dest))
@@ -396,7 +398,8 @@ def contact_sheets(frames, out_dir, seg_idx):
 
 DEFAULT_MODEL = {"cuda": "large-v3", "cpu": "small"}
 COMPUTE_TYPE = {"cuda": "int8_float16", "cpu": "int8"}
-TIMEOUT_PER_S = {"cuda": 3, "cpu": 10}  # seconds of runtime allowed per second of video, plus 10 min
+TIMEOUT_BASE_S = 600
+TIMEOUT_PER_S = {"cuda": 3, "cpu": 10}  # runtime allowed per second of video, on top of TIMEOUT_BASE_S
 
 
 def find_whisper():
@@ -421,6 +424,29 @@ def whisper_model(device):
 def last_line(text):
     lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
     return lines[-1][:300] if lines else "no error output"
+
+
+def run_killable(cmd, timeout):
+    """subprocess.run with a timeout that kills the whole process tree: launchers such as
+    uv's whisper-ctranslate2.exe start a child that would otherwise keep running.
+    Output goes to temp files so a surviving child cannot block on an open pipe."""
+    kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32"
+          else {"start_new_session": True})
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8"}, **kw)
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            raise
+        out.seek(0)
+        err.seek(0)
+        return (p.returncode, out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace"))
 
 
 def transcribe(video, d, info):
@@ -448,19 +474,18 @@ def transcribe(video, d, info):
         model = whisper_model(dev)
         cmd = [whisper, str(video), "--model", model, "--vad_filter", "True", "--device", dev,
                "--compute_type", COMPUTE_TYPE[dev], "--output_dir", str(tmp), "--output_format", "srt"]
-        timeout = 600 + TIMEOUT_PER_S[dev] * info["duration"]
+        timeout = TIMEOUT_BASE_S + TIMEOUT_PER_S[dev] * info["duration"]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=timeout, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            code, _, stderr = run_killable(cmd, timeout)
             produced = list(tmp.glob("*.srt"))
-            if p.returncode == 0 and produced:
+            if code == 0 and produced:
                 produced[0].replace(srt)
                 shutil.rmtree(tmp, ignore_errors=True)
                 meta.write_text(json.dumps({"model": model, "device": dev}), encoding="utf-8")
                 failed.unlink(missing_ok=True)
                 fallback = f" after {'; '.join(notes)}" if notes else ""
                 return srt, f"whisper {model} on {dev}{fallback}"
-            notes.append(f"{dev} failed: {last_line(p.stderr)}")
+            notes.append(f"{dev} failed: {last_line(stderr)}")
         except subprocess.TimeoutExpired:
             notes.append(f"{dev} timed out after {timeout:.0f}s")
         except OSError as e:
@@ -545,7 +570,8 @@ def prepare(args):
         if unavailable:
             L += [f"**TRANSCRIPT UNAVAILABLE:** {unavailable}", ""]
         L += [f"- source: `{video}`",
-             f"- duration: {fmt(dur)} ({dur:.1f}s), avg fps {info['avg_fps']}, segments of {SEGMENT_S // 60} min: {n_seg}",
+             f"- duration: {fmt(dur)} ({dur:.1f}s), avg fps {info['avg_fps']}, "
+             f"segments of {SEGMENT_S // 60} min: {n_seg}",
              f"- sampling: scene change > {SCENE_THRESHOLD} plus at least every {interval:.1f}s, "
              f"max {FRAMES_PER_SEGMENT} frames per segment",
              f"- transcript: {tnote}" + (f", {len(cues)} cues, `transcript.srt`" if cues else ""),
