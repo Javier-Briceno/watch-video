@@ -383,28 +383,81 @@ def contact_sheets(frames, out_dir, seg_idx):
     return sheets
 
 
+DEFAULT_MODEL = {"cuda": "large-v3", "cpu": "small"}
+COMPUTE_TYPE = {"cuda": "int8_float16", "cpu": "int8"}
+TIMEOUT_PER_S = {"cuda": 3, "cpu": 10}  # seconds of runtime allowed per second of video, plus 10 min
+
+
+def find_whisper():
+    return find_tool("WATCH_VIDEO_WHISPER", "whisper-ctranslate2", [Path.home() / ".local" / "bin"])
+
+
+def whisper_devices():
+    """auto: cuda only when an NVIDIA driver is visible (nvidia-smi), then cpu.
+    An explicit cuda has no cpu fallback, so a CUDA problem is not hidden."""
+    dev = os.environ.get("WATCH_VIDEO_DEVICE", "").strip().lower() or "auto"
+    if dev == "auto":
+        return ["cuda", "cpu"] if shutil.which("nvidia-smi") else ["cpu"]
+    if dev in ("cuda", "cpu"):
+        return [dev]
+    sys.exit(f"WATCH_VIDEO_DEVICE must be auto, cuda or cpu (got {dev!r})")
+
+
+def whisper_model(device):
+    return os.environ.get("WATCH_VIDEO_MODEL", "").strip() or DEFAULT_MODEL[device]
+
+
+def last_line(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1][:300] if lines else "no error output"
+
+
 def transcribe(video, d, info):
-    srt = d / "transcript.srt"
+    """Return (srt_path, note) or (None, reason). Never raises for whisper problems:
+    the visual analysis must survive any transcription failure."""
+    srt, meta, failed = d / "transcript.srt", d / "transcript.json", d / "transcript_failed.json"
     if srt.exists():
-        return srt, "cached"
-    whisper = find_tool("WATCH_VIDEO_WHISPER", "whisper-ctranslate2", [Path.home() / ".local" / "bin"])
+        m = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
+        return srt, f"whisper {m.get('model', '?')} on {m.get('device', '?')} (cached)"
+    whisper = find_whisper()
     if not whisper:
-        return None, "whisper-ctranslate2 not found"
+        return None, ("whisper-ctranslate2 is not installed (see the README); "
+                      "the answer can only use the frames")
+    devices = whisper_devices()
+    signature = [whisper, devices, [whisper_model(x) for x in devices]]
+    if failed.exists():
+        prev = json.loads(failed.read_text(encoding="utf-8"))
+        if prev.get("signature") == signature:
+            return None, prev["reason"] + " (from an earlier run; change WATCH_VIDEO_* settings to retry)"
     tmp = d / "_whisper"
-    tmp.mkdir(exist_ok=True)
-    base = [whisper, str(video), "--model", "large-v3", "--vad_filter", "True",
-            "--output_dir", str(tmp), "--output_format", "srt"]
-    used = "cuda"
-    p = run(base + ["--device", "cuda", "--compute_type", "int8_float16"], check=False)
-    if p.returncode != 0:
-        used = "cpu"
-        p = run(base + ["--device", "cpu", "--compute_type", "int8"], check=False)
-    produced = list(tmp.glob("*.srt"))
-    if p.returncode != 0 or not produced:
-        return None, f"transcription failed: {p.stderr[-500:]}"
-    produced[0].replace(srt)
-    tmp.rmdir()
-    return srt, used
+    notes = []
+    for dev in devices:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        model = whisper_model(dev)
+        cmd = [whisper, str(video), "--model", model, "--vad_filter", "True", "--device", dev,
+               "--compute_type", COMPUTE_TYPE[dev], "--output_dir", str(tmp), "--output_format", "srt"]
+        timeout = 600 + TIMEOUT_PER_S[dev] * info["duration"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=timeout, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            produced = list(tmp.glob("*.srt"))
+            if p.returncode == 0 and produced:
+                produced[0].replace(srt)
+                shutil.rmtree(tmp, ignore_errors=True)
+                meta.write_text(json.dumps({"model": model, "device": dev}), encoding="utf-8")
+                failed.unlink(missing_ok=True)
+                fallback = f" after {'; '.join(notes)}" if notes else ""
+                return srt, f"whisper {model} on {dev}{fallback}"
+            notes.append(f"{dev} failed: {last_line(p.stderr)}")
+        except subprocess.TimeoutExpired:
+            notes.append(f"{dev} timed out after {timeout:.0f}s")
+        except OSError as e:
+            notes.append(f"{dev} could not start: {e}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    reason = "transcription failed (" + "; ".join(notes) + "); the answer can only use the frames"
+    failed.write_text(json.dumps({"signature": signature, "reason": reason}), encoding="utf-8")
+    return None, reason
 
 
 SRT_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
@@ -458,29 +511,36 @@ def prepare(args):
                  for a, b, seg, dropped, sheets in segments]), encoding="utf-8")
             did.append("frames")
 
-        cues, tnote = [], "skipped (--no-audio); run prepare again without it to add"
+        cues, tnote, unavailable = [], "skipped (--no-audio); run prepare again without it to add", None
         if not info["has_audio"]:
             tnote = "no audio stream"
         elif not args.no_audio:
             fresh = not (d / "transcript.srt").exists()
-            srt, tnote = transcribe(video, d, info)
+            try:
+                srt, tnote = transcribe(video, d, info)
+            except (Exception, SystemExit) as e:  # the frames above must stay usable whatever happens here
+                srt, tnote = None, f"transcription failed ({e}); the answer can only use the frames"
             if srt:
                 cues = parse_srt(srt, info["audio_offset"] or 0.0)
-                tnote = "whisper large-v3" + (f" on {tnote}" if fresh else "")
                 if fresh:
                     did.append("transcript")
+            else:
+                unavailable = tnote
         if not did and index.exists() and (cues or args.no_audio or not info["has_audio"]):
             print(f"cached: {index}")
             return
 
-        L = [f"# {video.name}", "",
-             f"- source: `{video}`",
+        L = [f"# {video.name}", ""]
+        if unavailable:
+            L += [f"**TRANSCRIPT UNAVAILABLE:** {unavailable}", ""]
+        L += [f"- source: `{video}`",
              f"- duration: {fmt(dur)} ({dur:.1f}s), avg fps {info['avg_fps']}, segments of {SEGMENT_S // 60} min: {n_seg}",
              f"- sampling: scene change > {SCENE_THRESHOLD} plus at least every {interval:.1f}s, "
              f"max {FRAMES_PER_SEGMENT} frames per segment",
              f"- transcript: {tnote}" + (f", {len(cues)} cues, `transcript.srt`" if cues else ""),
              f"- frames dir: `{frames_dir}` (full resolution, file name = player time in seconds)",
              ""]
+        header_len = len(L)
         for i, (a, b, seg, dropped, sheets) in enumerate(segments, 1):
             L.append(f"## Segment {i}: {fmt(a)} - {fmt(b)} ({len(seg)} frames)")
             if dropped:
@@ -507,7 +567,7 @@ def prepare(args):
         index.write_text("\n".join(L) + "\n", encoding="utf-8")
         (d / "source.txt").write_text(str(video), encoding="utf-8")
         print(f"ready: {index}  (built: {', '.join(did) or 'index only'}; {time.time() - t0:.0f}s)")
-        print("\n".join(L[:8]))
+        print("\n".join(L[:header_len]))
         for a, b, seg, dropped, sheets in segments:
             print(f"segment {fmt(a)}-{fmt(b)}: {len(seg)} frames, {len(sheets)} sheets, dropped {dropped}")
 
