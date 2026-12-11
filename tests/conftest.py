@@ -9,7 +9,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "watch-video" / "watch_video.py"
-FONT_DIR = ROOT / "watch-video" / "fonts"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 FFMPEG = shutil.which("ffmpeg")
 
@@ -19,16 +18,39 @@ if not FFMPEG:
 AWKWARD = "dir with spaces ü ñ 'q'"
 
 
+BOX = (100, 100, 24, 24)  # x, y, w, h of the square that changes colour
+
+
 def make_change_video(path, seconds=14, change_at=11.4):
-    """White 1280x720 video, no audio; a 16 px amount changes from 1.234,50 to 1.284,50 at change_at."""
-    text = ("drawtext=fontfile=DejaVuSansMono-Bold.ttf:text='Saldo {v}':x=100:y=100:fontsize=16:"
-            "fontcolor=black:enable='{c}'")
-    vf = ",".join([text.format(v="1.234,50", c=f"lt(t,{change_at})"),
-                   text.format(v="1.284,50", c=f"gte(t,{change_at})")])
+    """White 1280x720 video, no audio; a 24 px square turns from black to red at change_at.
+    Too small for scene detection, so only sampling and drilling down can find it."""
+    x, y, w, h = BOX
+    box = "drawbox=x={x}:y={y}:w={w}:h={h}:color={c}:t=fill:enable='{e}'"
+    vf = ",".join([box.format(x=x, y=y, w=w, h=h, c="black", e=f"lt(t,{change_at})"),
+                   box.format(x=x, y=y, w=w, h=h, c="red", e=f"gte(t,{change_at})")])
     subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-f", "lavfi",
                     "-i", f"color=c=white:s=1280x720:d={seconds}:r=30", "-vf", vf,
-                    "-pix_fmt", "yuv420p", str(path)], check=True, cwd=FONT_DIR)
+                    "-pix_fmt", "yuv420p", str(path)], check=True)
     return path
+
+
+def region_pixels(image, x, y, w, h):
+    """RGB tuples of a rectangle of an image file, decoded by ffmpeg."""
+    raw = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-i", str(image), "-vf", f"crop={w}:{h}:{x}:{y}",
+                          "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], capture_output=True, check=True).stdout
+    return [tuple(raw[i:i + 3]) for i in range(0, len(raw), 3)]
+
+
+def is_yellow(p):
+    return p[0] > 180 and p[1] > 180 and p[2] < 100
+
+
+def is_red(p):
+    return p[0] > 180 and p[1] < 80 and p[2] < 80
+
+
+def is_dark(p):
+    return max(p) < 60
 
 
 @pytest.fixture(scope="session")

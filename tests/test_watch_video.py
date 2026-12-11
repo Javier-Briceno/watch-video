@@ -10,26 +10,79 @@ from pathlib import Path
 
 import pytest
 import watch_video as wv
-from conftest import FFMPEG, FIXTURES, ROOT, index_text, make_executable, run_wv
+from conftest import (
+    BOX,
+    FFMPEG,
+    FIXTURES,
+    ROOT,
+    index_text,
+    is_dark,
+    is_red,
+    is_yellow,
+    make_executable,
+    region_pixels,
+    run_wv,
+)
 
 FAKE_WHISPER = Path(__file__).resolve().parent / "fake_whisper.py"
 
 
 # --- visual pipeline (real ffmpeg) -------------------------------------------------------------
 
+CELL_W, CELL_H, STRIP = 640, 400, 40  # sheet cell for a 1280x720 video: 640x360 image under a 40 px label strip
+
+
+def cell_origin(k):
+    return (k % 3) * CELL_W, (k // 3) * CELL_H
+
+
+def box_in_cell(sheet, k):
+    """Pixels of the changing square inside sheet cell k (scaled by 0.5, inset to avoid edges)."""
+    x0, y0 = cell_origin(k)
+    x, y, _, _ = BOX
+    return region_pixels(sheet, x0 + x // 2 + 2, y0 + STRIP + y // 2 + 2, 8, 8)
+
+
 def test_prepare_and_pin_a_silent_change(env, change_video):
     shutil.copy(change_video, Path(env["WATCH_VIDEO_DIR"]) / "mi vídeo d'x.mp4")
     out = run_wv(["prepare", "latest"], env).stdout
     assert "ready:" in out and "no audio stream" in out
-    idx = index_text(env)
-    assert "TRANSCRIPT UNAVAILABLE" not in idx
-    sheets = list(Path(env["WATCH_VIDEO_CACHE"]).glob("*/sheets/*.jpg"))
-    assert len(sheets) >= 3
+    assert "TRANSCRIPT UNAVAILABLE" not in index_text(env)
+    cache = next(Path(env["WATCH_VIDEO_CACHE"]).iterdir())
+    # the sheet brackets the change: cell 4 is 11.0 s (still black), cell 5 is 11.5 s (red)
+    sheet = cache / "sheets" / "seg01_sheet03_9.0-13.0s.jpg"
+    assert all(is_dark(p) for p in box_in_cell(sheet, 4))
+    assert all(is_red(p) for p in box_in_cell(sheet, 5))
+    # drilling down pins it to the frame: 11.367 old, 11.400 new
     at = run_wv(["frames", "latest", "--at", "11.367,11.4"], env).stdout
     assert "00:11.37" in at and "00:11.40" in at
-    assert "at_00011.367s.jpg" in at and "at_00011.400s.jpg" in at
+    x, y, w, h = BOX
+    before = region_pixels(cache / "detail" / "at_00011.367s.jpg", x + 4, y + 4, w - 8, h - 8)
+    after = region_pixels(cache / "detail" / "at_00011.400s.jpg", x + 4, y + 4, w - 8, h - 8)
+    assert all(is_dark(p) for p in before) and all(is_red(p) for p in after)
     dense = run_wv(["frames", "latest", "--from", "11", "--to", "12", "--fps", "10"], env).stdout
     assert len(dense.strip().splitlines()) >= 9
+
+
+def test_sheet_cells_carry_their_time_label(env, change_video):
+    shutil.copy(change_video, Path(env["WATCH_VIDEO_DIR"]) / "v.mp4")
+    run_wv(["prepare", "latest"], env)
+    cache = next(Path(env["WATCH_VIDEO_CACHE"]).iterdir())
+    sheet = cache / "sheets" / "seg01_sheet01_0.0-4.0s.jpg"
+    for k in (0, 4, 8):
+        x0, y0 = cell_origin(k)
+        label = region_pixels(sheet, x0 + 8, y0 + 6, 164, 28)  # "0m0X.Xs" is 7 glyphs * 24 px - 4
+        assert sum(map(is_yellow, label)) / len(label) > 0.15, f"no label in cell {k}"
+        assert all(is_dark(p) for p in region_pixels(sheet, x0 + 400, y0 + 4, 200, 32))
+    assert not list((cache / "sheets").glob("_labels-*"))
+
+
+def test_label_image_has_expected_size(tmp_path):
+    data = wv.write_label("10m05.3s", tmp_path / "l.ppm").read_bytes()
+    header = f"P6 {(8 * 6 - 1) * wv.LABEL_SCALE} {7 * wv.LABEL_SCALE} 255\n".encode()
+    assert data.startswith(header)
+    assert len(data) == len(header) + (8 * 6 - 1) * wv.LABEL_SCALE * 7 * wv.LABEL_SCALE * 3
+    assert wv.YELLOW in data
 
 
 def test_second_prepare_uses_the_cache(env, change_video):
@@ -49,14 +102,51 @@ def test_container_without_duration_header(env, change_video):
     run_wv(["prepare", "latest"], env)
 
 
-def test_unlabelled_sheets_when_ffmpeg_has_no_drawtext(env, change_video, monkeypatch):
+def test_concurrent_prepare_builds_one_cache(env, change_video):
+    shutil.copy(change_video, Path(env["WATCH_VIDEO_DIR"]) / "v.mp4")
+    cmd = [sys.executable, "-I", str(ROOT / "watch-video" / "watch_video.py"), "prepare", "latest"]
+    procs = [subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              encoding="utf-8", errors="replace") for _ in range(2)]
+    outs = [p.communicate(timeout=300) for p in procs]
+    assert [p.returncode for p in procs] == [0, 0], outs
+    assert sum("ready:" in o for o, _ in outs) == 1 and sum("cached:" in o for o, _ in outs) == 1
+    assert len(list(Path(env["WATCH_VIDEO_CACHE"]).iterdir())) == 1
+    assert not list(Path(env["WATCH_VIDEO_CACHE"]).glob("*/.lock"))
+
+
+def test_failure_while_building_sheets_leaves_no_debris(env, change_video, monkeypatch):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setattr(wv, "has_drawtext", lambda: False)
+    shutil.copy(change_video, Path(env["WATCH_VIDEO_DIR"]) / "v.mp4")
+    real_run, calls = wv.run, []
+
+    def failing_run(cmd, *a, **kw):
+        if "-filter_complex" in cmd:
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("simulated crash on the second sheet")
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(wv, "run", failing_run)
+    with pytest.raises(RuntimeError):
+        wv.prepare(type("A", (), {"video": "latest", "no_audio": False})())
+    cache = next(Path(env["WATCH_VIDEO_CACHE"]).iterdir())
+    assert not list(cache.glob("sheets/_labels-*")) and not (cache / "frames.json").exists()
+    assert not (cache / ".lock").exists()
+    monkeypatch.setattr(wv, "run", real_run)
+    run_wv(["prepare", "latest"], env)
+    assert (cache / "frames.json").exists() and len(list(cache.glob("sheets/*.jpg"))) == 4
+
+
+def test_cache_of_an_older_config_version_is_not_reused(env, change_video):
     video = Path(env["WATCH_VIDEO_DIR"]) / "v.mp4"
     shutil.copy(change_video, video)
-    wv.prepare(type("A", (), {"video": str(video), "no_audio": False})())
-    assert "cell times left to right" in index_text(env)
+    old = Path(env["WATCH_VIDEO_CACHE"]) / f"{wv.sha256(video)[:20]}-v2"
+    old.mkdir(parents=True)
+    (old / "index.md").write_text("OLD", encoding="utf-8")
+    run_wv(["prepare", "latest"], env)
+    new = Path(env["WATCH_VIDEO_CACHE"]) / f"{wv.sha256(video)[:20]}-v{wv.CONFIG_VERSION}"
+    assert new != old and "OLD" not in (new / "index.md").read_text(encoding="utf-8")
 
 
 # --- transcription ladder (fake whisper) ------------------------------------------------------
@@ -136,7 +226,7 @@ def test_invalid_device_setting_keeps_the_frames(env):
 @pytest.mark.skipif(os.environ.get("WATCH_VIDEO_TEST_WHISPER") != "1", reason="real whisper not requested")
 def test_real_whisper_on_cpu(env):
     del env["WATCH_VIDEO_WHISPER"]
-    env.update(WATCH_VIDEO_DEVICE="cpu", WATCH_VIDEO_MODEL=os.environ.get("WATCH_VIDEO_TEST_MODEL", "base"))
+    env.update(WATCH_VIDEO_DEVICE="cpu", WATCH_VIDEO_MODEL=os.environ.get("WATCH_VIDEO_TEST_MODEL", "small"))
     shutil.copy(FIXTURES / "speech.mp4", Path(env["WATCH_VIDEO_DIR"]) / "speech.mp4")
     run_wv(["prepare", "latest"], env)
     idx = index_text(env)
@@ -239,7 +329,13 @@ def test_lock_waits_for_a_live_holder_and_heartbeat_keeps_it_fresh(tmp_path, mon
 def test_doctor_ready_without_whisper(env):
     p = run_wv(["doctor"], env, check=False)
     assert p.returncode == 0, p.stdout
-    assert "[WARN] whisper" in p.stdout and "labels with bundled font" in p.stdout
+    assert "[WARN] whisper" in p.stdout and "[OK  ] sheet labels (PPM + overlay)" in p.stdout
+
+
+def test_doctor_fails_when_the_video_folder_is_missing(env):
+    env["WATCH_VIDEO_DIR"] = str(Path(env["WATCH_VIDEO_DIR"]) / "does-not-exist")
+    p = run_wv(["doctor"], env, check=False)
+    assert p.returncode == 1 and "[FAIL] video folder" in p.stdout
 
 
 def test_doctor_fails_when_ffmpeg_is_missing(env):

@@ -26,16 +26,13 @@ import threading
 import time
 from pathlib import Path
 
-CONFIG_VERSION = "2"  # bump when sampling/transcription settings change
+CONFIG_VERSION = "3"  # bump when sampling, sheets or transcription settings change
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"}
 PARTIAL_SUFFIXES = (".part", ".crdownload", ".download", ".partial")
 SEGMENT_S = 600
 FRAMES_PER_SEGMENT = 120
 SCENE_THRESHOLD = 0.08
 MAX_LONG_SIDE = 1920
-SKILL_DIR = Path(__file__).resolve().parent
-FONT_DIR = SKILL_DIR / "fonts"
-FONT_FILE = "DejaVuSansMono-Bold.ttf"  # relative: ffmpeg runs with cwd=FONT_DIR, so no path escaping
 MIN_FFMPEG = (5, 1)  # -fps_mode
 LOCK_STALE_S = 60
 LOCK_HEARTBEAT_S = 10
@@ -118,12 +115,6 @@ def tool_version(exe):
     return (5, 1) if (major, minor) >= (8, 44) else (5, 0)
 
 
-@functools.lru_cache(None)
-def has_drawtext():
-    p = run([ffmpeg(), "-hide_banner", "-filters"], check=False)
-    return bool(re.search(r"^\s*\S+\s+drawtext\s", p.stdout, re.M))
-
-
 def run(cmd, check=True, cwd=None, timeout=None):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -143,6 +134,44 @@ def fmt(t):
 def label(t):
     m, s = divmod(t, 60)
     return f"{int(m)}m{s:04.1f}s"
+
+
+# 5x7 bitmap glyphs for sheet labels. Drawing them here avoids drawtext, which needs an
+# ffmpeg built with freetype (Homebrew's default ffmpeg is not) and a font file.
+GLYPHS = {
+    "0": "01110 10001 10011 10101 11001 10001 01110",
+    "1": "00100 01100 00100 00100 00100 00100 01110",
+    "2": "01110 10001 00001 00010 00100 01000 11111",
+    "3": "11110 00001 00001 01110 00001 00001 11110",
+    "4": "00010 00110 01010 10010 11111 00010 00010",
+    "5": "11111 10000 11110 00001 00001 10001 01110",
+    "6": "00110 01000 10000 11110 10001 10001 01110",
+    "7": "11111 00001 00010 00100 01000 01000 01000",
+    "8": "01110 10001 10001 01110 10001 10001 01110",
+    "9": "01110 10001 10001 01111 00001 00010 01100",
+    "m": "00000 00000 11010 10101 10101 10101 10101",
+    "s": "00000 00000 01111 10000 01110 00001 11110",
+    ".": "00000 00000 00000 00000 00000 01100 01100",
+}
+LABEL_SCALE = 4
+YELLOW, BLACK = b"\xff\xff\x00", b"\x00\x00\x00"
+
+
+def write_label(text, path, scale=LABEL_SCALE):
+    """Yellow-on-black PPM of text (glyphs above only), 7*scale pixels high."""
+    rows = [g.split() for g in (GLYPHS[c] for c in text)]
+    width = (len(text) * 6 - 1) * scale
+    out = bytearray(f"P6 {width} {7 * scale} 255\n".encode())
+    for y in range(7):
+        line = bytearray()
+        for i, glyph in enumerate(rows):
+            for bit in glyph[y]:
+                line += (YELLOW if bit == "1" else BLACK) * scale
+            if i < len(rows) - 1:
+                line += BLACK * scale
+        out += bytes(line) * scale
+    path.write_bytes(bytes(out))
+    return path
 
 
 def arrival(st):
@@ -373,25 +402,27 @@ def contact_sheets(frames, out_dir, seg_idx):
     ch = ih + strip
     for i in range(0, len(frames), 9):
         group = frames[i:i + 9]
-        cmd = [ffmpeg(), "-hide_banner", "-v", "error", "-y"]
-        for _, p in group:
-            cmd += ["-i", str(p)]
-        parts, labels = [], []
-        for j, (t, _) in enumerate(group):
-            text = (f",drawtext=fontfile={FONT_FILE}:text='{label(t)}':x=8:y=6:fontsize=30:fontcolor=yellow"
-                    if has_drawtext() else "")
-            parts.append(
-                f"[{j}]scale={cw}:{ih}:force_original_aspect_ratio=decrease,"
-                f"pad={cw}:{ch}:(ow-iw)/2:{strip}+({ih}-ih)/2:color=black{text}[c{j}]")
-            labels.append(f"[c{j}]")
-        for j in range(len(group), 9):
-            parts.append(f"color=black:s={cw}x{ch}:d=1[c{j}]")
-            labels.append(f"[c{j}]")
-        layout = "|".join(f"{(k % 3) * cw}_{(k // 3) * ch}" for k in range(9))
-        parts.append("".join(labels) + f"xstack=inputs=9:layout={layout}[out]")
         name = out_dir / f"seg{seg_idx:02d}_sheet{i // 9 + 1:02d}_{group[0][0]:.1f}-{group[-1][0]:.1f}s.jpg"
-        cmd += ["-filter_complex", ";".join(parts), "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(name)]
-        run(cmd, cwd=FONT_DIR)
+        with tempfile.TemporaryDirectory(prefix="_labels-", dir=out_dir) as tmp:
+            cmd = [ffmpeg(), "-hide_banner", "-v", "error", "-y"]
+            for _, p in group:
+                cmd += ["-i", str(p)]
+            for j, (t, _) in enumerate(group):
+                cmd += ["-i", str(write_label(label(t), Path(tmp) / f"{j}.ppm"))]
+            parts, cells = [], []
+            for j in range(len(group)):
+                parts.append(
+                    f"[{j}]scale={cw}:{ih}:force_original_aspect_ratio=decrease,"
+                    f"pad={cw}:{ch}:(ow-iw)/2:{strip}+({ih}-ih)/2:color=black[p{j}];"
+                    f"[p{j}][{len(group) + j}]overlay=8:6[c{j}]")
+                cells.append(f"[c{j}]")
+            for j in range(len(group), 9):
+                parts.append(f"color=black:s={cw}x{ch}:d=1[c{j}]")
+                cells.append(f"[c{j}]")
+            layout = "|".join(f"{(k % 3) * cw}_{(k // 3) * ch}" for k in range(9))
+            parts.append("".join(cells) + f"xstack=inputs=9:layout={layout}[out]")
+            cmd += ["-filter_complex", ";".join(parts), "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(name)]
+            run(cmd)
         sheets.append(name)
     return sheets
 
@@ -583,14 +614,8 @@ def prepare(args):
             if dropped:
                 L.append(f"DENSE: {dropped} extra frames dropped to stay within budget; "
                          f"use `frames --from --to` for detail here.")
-            if has_drawtext():
-                L.append("Contact sheets (each cell labelled with its time):")
-                L += [f"- `{s}`" for s in sheets]
-            else:
-                L.append("Contact sheets (unlabelled: this ffmpeg has no drawtext; "
-                         "cell times left to right, top to bottom):")
-                L += [f"- `{s}`: " + ", ".join(fmt(t) for t, _ in seg[k * 9:k * 9 + 9])
-                      for k, s in enumerate(sheets)]
+            L.append("Contact sheets (each cell labelled with its time):")
+            L += [f"- `{s}`" for s in sheets]
             L.append("")
             L.append("| time | frame | speech at that moment |")
             L.append("|---|---|---|")
@@ -646,7 +671,7 @@ def list_cmd(_):
         print(f"{i:2d}. {arrived}  {st.st_size / 1e6:7.1f} MB  {v.name}")
 
 
-CORE_FILTERS = ["select", "showinfo", "scale", "crop", "pad", "xstack", "color"]
+CORE_FILTERS = ["select", "showinfo", "scale", "crop", "pad", "overlay", "xstack", "color"]
 MODEL_SIZES = {"tiny": "75 MB", "base": "145 MB", "small": "480 MB", "medium": "1.5 GB", "large-v3": "3 GB"}
 
 
@@ -684,18 +709,18 @@ def doctor_cmd(_):
         else:
             row("OK", "ffmpeg", f"{ff} ({v[0]}.{v[1]})")
         out = run([ff, "-hide_banner", "-filters"], check=False).stdout
-        have = set(re.findall(r"^\s*\S+\s+(\w+)\s", out, re.M))
+        have = set(re.findall(r"^\s*\S+\s+(\w+)\s", out, re.MULTILINE))
         missing = [f for f in CORE_FILTERS if f not in have]
         row("FAIL" if missing else "OK", "ffmpeg filters",
             f"missing {', '.join(missing)}" if missing else ", ".join(CORE_FILTERS))
-        if "drawtext" not in have:
-            row("WARN", "drawtext", "not in this ffmpeg build: sheets will be unlabelled (times listed in index.md)")
-        else:
-            p = run([ff, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x40:d=0.1",
-                     "-vf", f"drawtext=fontfile={FONT_FILE}:text='0m00.0s':fontsize=20:fontcolor=yellow",
-                     "-frames:v", "1", "-f", "null", "-"], check=False, cwd=FONT_DIR)
-            row("OK" if p.returncode == 0 else "FAIL", "labels with bundled font",
-                FONT_FILE if p.returncode == 0 else last_line(p.stderr))
+        with tempfile.TemporaryDirectory(prefix="watch-video-doctor-") as tmp:
+            ppm, jpg = write_label("0m11.4s", Path(tmp) / "label.ppm"), Path(tmp) / "sheet.jpg"
+            p = run([ff, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=240x40:d=0.1",
+                     "-i", str(ppm), "-filter_complex", "[0][1]overlay=8:6", "-frames:v", "1", str(jpg)],
+                    check=False)
+            ok = p.returncode == 0 and jpg.is_file() and jpg.stat().st_size > 0
+            row("OK" if ok else "FAIL", "sheet labels (PPM + overlay)",
+                "test image rendered" if ok else last_line(p.stderr))
     fp = find_tool("WATCH_VIDEO_FFPROBE", "ffprobe")
     row("OK" if fp else "FAIL", "ffprobe", fp or "not found; it ships with ffmpeg, or set WATCH_VIDEO_FFPROBE")
 
