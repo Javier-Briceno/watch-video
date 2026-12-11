@@ -2,6 +2,7 @@
 that a coding agent can inspect. Everything runs locally (ffmpeg + whisper).
 
 Usage:
+  watch_video.py doctor
   watch_video.py list
   watch_video.py prepare <video|latest|N> [--no-audio]
   watch_video.py frames <video|latest|N> --at 12.5,40
@@ -14,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -102,7 +104,16 @@ def tool_version(exe):
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"version n?(\d+)\.(\d+)", out)
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    # git builds have no release number; libavfilter 8.44 shipped with ffmpeg 5.1, 9/10/11 with 6/7/8
+    m = re.search(r"libavfilter\s+(\d+)\.\s*(\d+)", out)
+    if not m:
+        return None
+    major, minor = int(m.group(1)), int(m.group(2))
+    if major >= 9:
+        return major - 3, 0
+    return (5, 1) if (major, minor) >= (8, 44) else (5, 0)
 
 
 @functools.lru_cache(None)
@@ -605,14 +616,114 @@ def frames_cmd(args):
 def list_cmd(_):
     for i, v in enumerate(dir_videos(), 1):
         st = v.stat()
-        arrived = time.strftime("%Y-%m-%d %H:%M", time.localtime(getattr(st, "st_birthtime", st.st_ctime)))
+        arrived = time.strftime("%Y-%m-%d %H:%M", time.localtime(arrival(st)))
         print(f"{i:2d}. {arrived}  {st.st_size / 1e6:7.1f} MB  {v.name}")
+
+
+CORE_FILTERS = ["select", "showinfo", "scale", "crop", "pad", "xstack", "color"]
+MODEL_SIZES = {"tiny": "75 MB", "base": "145 MB", "small": "480 MB", "medium": "1.5 GB", "large-v3": "3 GB"}
+
+
+def hf_hub_dir():
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]) / "hub"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".cache") / "huggingface" / "hub"
+
+
+def doctor_cmd(_):
+    """Read-only check of everything the skill needs. Downloads nothing, changes no settings."""
+    fails = 0
+
+    def row(status, what, detail=""):
+        nonlocal fails
+        fails += status == "FAIL"
+        print(f"[{status:4}] {what}" + (f": {detail}" if detail else ""))
+
+    ok_py = sys.version_info >= (3, 10)
+    row("OK" if ok_py else "FAIL", "python", f"{platform.python_version()} on {sys.platform} {platform.machine()}"
+        + ("" if ok_py else " (need 3.10+)"))
+
+    ff = find_tool("WATCH_VIDEO_FFMPEG", "ffmpeg")
+    if not ff:
+        row("FAIL", "ffmpeg", "not found; install ffmpeg >= 5.1 (see README) or set WATCH_VIDEO_FFMPEG")
+    else:
+        v = tool_version(ff)
+        if v is None:
+            row("WARN", "ffmpeg", f"{ff}: version not readable (date/git build); needs >= 5.1")
+        elif v < MIN_FFMPEG:
+            row("FAIL", "ffmpeg", f"{ff}: {v[0]}.{v[1]} is too old; needs >= 5.1")
+        else:
+            row("OK", "ffmpeg", f"{ff} ({v[0]}.{v[1]})")
+        out = run([ff, "-hide_banner", "-filters"], check=False).stdout
+        have = set(re.findall(r"^\s*\S+\s+(\w+)\s", out, re.M))
+        missing = [f for f in CORE_FILTERS if f not in have]
+        row("FAIL" if missing else "OK", "ffmpeg filters",
+            f"missing {', '.join(missing)}" if missing else ", ".join(CORE_FILTERS))
+        if "drawtext" not in have:
+            row("WARN", "drawtext", "not in this ffmpeg build: sheets will be unlabelled (times listed in index.md)")
+        else:
+            p = run([ff, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x40:d=0.1",
+                     "-vf", f"drawtext=fontfile={FONT_FILE}:text='0m00.0s':fontsize=20:fontcolor=yellow",
+                     "-frames:v", "1", "-f", "null", "-"], check=False, cwd=FONT_DIR)
+            row("OK" if p.returncode == 0 else "FAIL", "labels with bundled font",
+                FONT_FILE if p.returncode == 0 else last_line(p.stderr))
+    fp = find_tool("WATCH_VIDEO_FFPROBE", "ffprobe")
+    row("OK" if fp else "FAIL", "ffprobe", fp or "not found; it ships with ffmpeg, or set WATCH_VIDEO_FFPROBE")
+
+    vd = video_dir()
+    if not vd.is_dir():
+        row("FAIL", "video folder", f"{vd} does not exist; set WATCH_VIDEO_DIR")
+    else:
+        try:
+            vids = dir_videos()
+            row("OK", "video folder", f"{vd} ({len(vids)} videos" + (f", latest: {vids[0].name})" if vids else ")"))
+        except OSError as e:
+            row("FAIL", "video folder", f"{vd} not readable: {e}")
+
+    cr = cache_root()
+    try:
+        cr.mkdir(parents=True, exist_ok=True)
+        probe_file = cr / f".doctor-{os.getpid()}"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink()
+        free = shutil.disk_usage(cr).free / 1e9
+        row("OK" if free > 1 else "WARN", "cache", f"{cr} (writable, {free:.1f} GB free)")
+    except OSError as e:
+        row("FAIL", "cache", f"{cr} not writable: {e}; set WATCH_VIDEO_CACHE")
+
+    wh = find_whisper()
+    if not wh:
+        row("WARN", "whisper", "whisper-ctranslate2 not installed: videos work without speech (visual only)")
+    else:
+        p = run([wh, "--version"], check=False, timeout=120)
+        row("OK" if p.returncode == 0 else "WARN", "whisper", f"{wh} ({last_line(p.stdout or p.stderr)})")
+        try:
+            devices = whisper_devices()
+        except SystemExit as e:
+            row("FAIL", "WATCH_VIDEO_DEVICE", str(e))
+            devices = []
+        nv = shutil.which("nvidia-smi")
+        row("OK", "nvidia-smi", nv if nv else "not found (CUDA not tried in auto mode; CPU is used)")
+        for dev in devices:
+            model = whisper_model(dev)
+            cached = any(hf_hub_dir().glob(f"models--*--faster-whisper-{model}"))
+            row("OK" if cached else "WARN", f"transcription on {dev}",
+                f"model {model} " + ("already downloaded" if cached else
+                                     f"downloads on first use (~{MODEL_SIZES.get(model, '?')}), needs internet once"))
+        if devices and devices[0] == "cuda":
+            print("       CUDA is only proven by a real run; if it fails, prepare falls back to CPU and says so.")
+    print("\nresult:", "FAIL - fix the lines marked FAIL" if fails else "ready")
+    sys.exit(1 if fails else 0)
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("doctor").set_defaults(fn=doctor_cmd)
     sub.add_parser("list").set_defaults(fn=list_cmd)
     p = sub.add_parser("prepare")
     p.add_argument("video")
