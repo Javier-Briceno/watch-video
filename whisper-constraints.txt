@@ -1,0 +1,7 @@
+# Versions tested together. Used by: uv tool install --python 3.12 -c whisper-constraints.txt whisper-ctranslate2
+whisper-ctranslate2==0.5.8
+faster-whisper==1.2.1
+ctranslate2==4.8.2
+av>=18.1.1,<19
+onnxruntime==1.32.0; sys_platform != "darwin"
+onnxruntime==1.23.2; sys_platform == "darwin"

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.srt
+*.log
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.m4v
+*.avi
+!tests/fixtures/*
