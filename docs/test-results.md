@@ -47,7 +47,13 @@ the corresponding test fail.
 | `auto` with the GPU hidden (`CUDA_VISIBLE_DEVICES=-1`) | CUDA fails ("no CUDA-capable device"), CPU `small` transcribes |
 | `cuda` with the GPU hidden | no transcript, frames kept, reason shown |
 | 12 min talk recording, first run | frames 47 s, `large-v3` on GPU 4.5 min; second run 1 s |
-| Blind test with the first version: fresh Claude Code and Codex sessions, "watch the latest video" | both found the change at 11.400 s |
+| Skill installed with the README's PowerShell commands into `~/.claude/skills` and `~/.codex/skills`; running them again leaves both untouched | pass |
+| Fresh Claude Code 2.1 session (`claude -p`) in an unrelated folder, "watch the latest video", 24 px square video | found and ran the installed skill; first red frame 11.400 s, last black 11.367 s |
+| Fresh Codex CLI 0.167 session (`codex exec`), same prompt and video | same answer; 48k tokens |
+
+The agent tests ran on a machine whose global agent instructions also mention
+video handling, so they show that the skill is found and runs, not how an agent
+without such instructions phrases its answer.
 
 ## Not verified
 
