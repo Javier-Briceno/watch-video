@@ -507,7 +507,7 @@ def transcribe(video, d, info):
                "--compute_type", COMPUTE_TYPE[dev], "--output_dir", str(tmp), "--output_format", "srt"]
         timeout = TIMEOUT_BASE_S + TIMEOUT_PER_S[dev] * info["duration"]
         try:
-            code, _, stderr = run_killable(cmd, timeout)
+            code, stdout, stderr = run_killable(cmd, timeout)
             produced = list(tmp.glob("*.srt"))
             if code == 0 and produced:
                 produced[0].replace(srt)
@@ -516,7 +516,7 @@ def transcribe(video, d, info):
                 failed.unlink(missing_ok=True)
                 fallback = f" after {'; '.join(notes)}" if notes else ""
                 return srt, f"whisper {model} on {dev}{fallback}"
-            notes.append(f"{dev} failed: {last_line(stderr)}")
+            notes.append(f"{dev} failed: {last_line(stderr) if stderr.strip() else last_line(stdout)}")
         except subprocess.TimeoutExpired:
             notes.append(f"{dev} timed out after {timeout:.0f}s")
         except OSError as e:

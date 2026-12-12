@@ -18,7 +18,8 @@ if log:
 if mode == "hang":
     time.sleep(60)
 if mode == "all_fail" or (mode == "cuda_fail" and device == "cuda"):
-    print(f"RuntimeError: simulated {device} failure (cudnn missing)", file=sys.stderr)
+    stream = sys.stdout if os.environ.get("FAKE_WHISPER_ERROR_ON_STDOUT") else sys.stderr
+    print(f"RuntimeError: simulated {device} failure (cudnn missing)", file=stream)
     sys.exit(1)
 (out_dir / (Path(args[0]).stem + ".srt")).write_text(
     "1\n00:00:00,000 --> 00:00:02,000\nhello from the fake\n", encoding="utf-8")

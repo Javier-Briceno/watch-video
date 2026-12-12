@@ -180,6 +180,13 @@ def test_cuda_failure_falls_back_to_cpu(env, fake_whisper):
     assert fake_whisper.read_text().split() == ["cuda", "cpu"]
 
 
+def test_failure_reason_printed_on_stdout_is_reported(env, fake_whisper):
+    # whisper-ctranslate2 prints "CUDA failed with error ..." on stdout, not stderr
+    env.update(FAKE_WHISPER_MODE="cuda_fail", FAKE_WHISPER_ERROR_ON_STDOUT="1")
+    run_wv(["prepare", "latest"], env)
+    assert "cuda failed: RuntimeError: simulated cuda failure" in index_text(env)
+
+
 def test_explicit_cuda_has_no_cpu_fallback(env, fake_whisper):
     env.update(FAKE_WHISPER_MODE="cuda_fail", WATCH_VIDEO_DEVICE="cuda")
     run_wv(["prepare", "latest"], env)
