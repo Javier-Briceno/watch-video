@@ -1,13 +1,57 @@
 # watch-video
 
-An agent skill that lets **Claude Code** and **Codex** watch a local video. Ask
-"watch the latest video" and the agent extracts timestamped frames, contact
-sheets and (optionally) a transcript, opens the images and answers with what it
-saw, heard and inferred, each with its time.
+**Claude Code** and **Codex** can answer questions about a local video using
+timestamped frames and an optional transcript.
 
-Everything runs on your machine with ffmpeg and, optionally, whisper. The video
-file is never uploaded. The frames the agent opens are sent to its model like
-any screenshot you would paste.
+![Nine timestamped frames of an order import with a warning at six seconds](docs/example/contact-sheet.jpg)
+
+**Watch order-import.mp4. Did the import finish without problems?**
+
+> No, not entirely: the import reached "7 batches processed / done" (at 12.0s), but a warning at 6.0s, during batch 4 of 7, said **"12 orders skipped"**. The final screen doesn't mention it, and the video doesn't show why those orders were skipped or which ones they were, so check that before treating the import as complete.
+
+Unedited answer from Claude Code with Claude Sonnet 5.6 on 2026-12-23, asked to
+answer in English in two or three sentences.
+
+**Privacy** — The video stays on your computer. The agent sends the frames
+and text it reads to its model.
+
+The [sample video](docs/example/order-import.mp4) is synthetic and uses
+fictional orders. To recreate the contact sheet, run this from the repository root.
+
+```sh
+python -I watch-video/watch_video.py prepare docs/example/order-import.mp4
+```
+
+Open the `index.md` file printed by the command to find the sheet.
+
+## Limitations
+
+- Frames are sampled every 0.5-5 s plus scene changes. Events shorter than
+  that are caught only by chance unless the agent samples the interval densely.
+- CPU transcription is slow on long videos, and the default CPU model (`small`)
+  is less accurate than `large-v3`. On clips of a few seconds whisper can guess
+  the wrong language.
+- A transcript is cached with the model that made it; delete the cache folder
+  to redo it with another model.
+- Opening frames uses the agent's tokens: roughly 3,000 per contact sheet.
+
+## How it behaves
+
+- **Which video is "latest":** the video file (`mp4 mov webm mkv m4v avi`)
+  that most recently arrived at the top level of the video folder: creation
+  time on Windows and macOS, last status change on Linux (where a rename also
+  counts). Hidden files, empty files and files with an unfinished-download
+  sibling (`.part`, `.crdownload`, `.download`) are skipped; a file that is
+  still growing is refused with a message.
+- **Transcription:** `auto` tries CUDA only when `nvidia-smi` is present, then
+  the CPU. If whisper is missing or every attempt fails or times out, the frames
+  are still produced and `index.md` starts with `TRANSCRIPT UNAVAILABLE` and the
+  reason; the agent is told to pass that on. A failure is not retried until the
+  whisper settings change. `WATCH_VIDEO_DEVICE=cuda` has no CPU fallback, which
+  makes CUDA problems visible.
+- **Cache:** keyed by the file content, so renaming a video does not redo the
+  work. Delete the cache folder at any time; it is rebuilt on demand. It is
+  never cleaned automatically (about 16 MB per 12 minutes of video).
 
 ## Compatibility
 
@@ -121,35 +165,6 @@ All settings are optional environment variables:
 Set them where your agent starts: in your shell profile for terminal agents.
 On macOS, an app started from the Dock does not read `~/.zshrc`.
 
-## How it behaves
-
-- **Which video is "latest":** the video file (`mp4 mov webm mkv m4v avi`)
-  that most recently arrived at the top level of the video folder: creation
-  time on Windows and macOS, last status change on Linux (where a rename also
-  counts). Hidden files, empty files and files with an unfinished-download
-  sibling (`.part`, `.crdownload`, `.download`) are skipped; a file that is
-  still growing is refused with a message.
-- **Transcription:** `auto` tries CUDA only when `nvidia-smi` is present, then
-  the CPU. If whisper is missing or every attempt fails or times out, the frames
-  are still produced and `index.md` starts with `TRANSCRIPT UNAVAILABLE` and the
-  reason; the agent is told to pass that on. A failure is not retried until the
-  whisper settings change. `WATCH_VIDEO_DEVICE=cuda` has no CPU fallback, which
-  makes CUDA problems visible.
-- **Cache:** keyed by the file content, so renaming a video does not redo the
-  work. Delete the cache folder at any time; it is rebuilt on demand. It is
-  never cleaned automatically (about 16 MB per 12 minutes of video).
-
-## Limitations
-
-- Frames are sampled every 0.5-5 s plus scene changes. Events shorter than
-  that are caught only by chance unless the agent samples the interval densely.
-- CPU transcription is slow on long videos, and the default CPU model (`small`)
-  is less accurate than `large-v3`. On clips of a few seconds whisper can guess
-  the wrong language.
-- A transcript is cached with the model that made it; delete the cache folder
-  to redo it with another model.
-- Opening frames uses the agent's tokens: roughly 3,000 per contact sheet.
-
 ## Development
 
 ```sh
@@ -158,6 +173,11 @@ uv run ruff check .
 uv run pytest                                  # needs ffmpeg
 WATCH_VIDEO_TEST_WHISPER=1 uv run pytest -m whisper   # real transcription on CPU
 ```
+
+## Use of AI
+
+I use AI coding assistants to draft and revise most of the code. I define the
+requirements and limits, and check the changes with tests.
 
 ## License
 
