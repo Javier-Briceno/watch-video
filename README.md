@@ -41,7 +41,7 @@ Open the `index.md` file printed by the command to find the sheet.
   that most recently arrived at the top level of the video folder: creation
   time on Windows and macOS, last status change on Linux (where a rename also
   counts). Files whose names start with a dot, empty files and files with an unfinished-download
-  sibling (`.part`, `.crdownload`, `.download`) are skipped. A file
+  sibling (`.part`, `.crdownload`, `.download`, `.partial`) are skipped. A file
   that is still being written is refused with a message.
 - **Transcription:** `auto` tries CUDA only when `nvidia-smi` is present, then
   the CPU. If whisper is missing or every attempt fails or times out, the frames
