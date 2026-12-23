@@ -1,7 +1,7 @@
 # watch-video
 
-**Claude Code** and **Codex** can answer questions about a local video using
-timestamped frames and an optional transcript.
+Lets **Claude Code** and **Codex** watch a local video through timestamped
+frames and an optional transcript, and answer questions about it.
 
 ![Nine timestamped frames of an order import with a warning at six seconds](docs/example/contact-sheet.jpg)
 
@@ -12,8 +12,8 @@ timestamped frames and an optional transcript.
 Unedited answer from Claude Code with Claude Sonnet 5.6 on 2026-12-23, asked to
 answer in English in two or three sentences.
 
-**Privacy** — The video stays on your computer. The agent sends the frames
-and text it reads to its model.
+The video stays on your computer. The agent sends the frames and text it reads
+to its model.
 
 The [sample video](docs/example/order-import.mp4) is synthetic and uses
 fictional orders. To recreate the contact sheet, run this from the repository root.
@@ -176,8 +176,7 @@ WATCH_VIDEO_TEST_WHISPER=1 uv run pytest -m whisper   # real transcription on CP
 
 ## Use of AI
 
-I use AI coding assistants to draft and revise most of the code. I define the
-requirements and limits, and check the changes with tests.
+Most of the code was written with AI coding assistants.
 
 ## License
 
