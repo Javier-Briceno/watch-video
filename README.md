@@ -40,9 +40,9 @@ Open the `index.md` file printed by the command to find the sheet.
 - **Which video is "latest":** the video file (`mp4 mov webm mkv m4v avi`)
   that most recently arrived at the top level of the video folder: creation
   time on Windows and macOS, last status change on Linux (where a rename also
-  counts). Hidden files, empty files and files with an unfinished-download
-  sibling (`.part`, `.crdownload`, `.download`) are skipped; a file that is
-  still growing is refused with a message.
+  counts). Files whose names start with a dot, empty files and files with an unfinished-download
+  sibling (`.part`, `.crdownload`, `.download`) are skipped. A file
+  that is still being written is refused with a message.
 - **Transcription:** `auto` tries CUDA only when `nvidia-smi` is present, then
   the CPU. If whisper is missing or every attempt fails or times out, the frames
   are still produced and `index.md` starts with `TRANSCRIPT UNAVAILABLE` and the
@@ -113,8 +113,9 @@ cd watch-video
 python3 -I watch-video/watch_video.py doctor
 ```
 
-On Windows use `python` or `py` instead of `python3`. `doctor` only reads: it
-downloads nothing and changes nothing. Fix every line marked `FAIL`; `WARN`
+On Windows use `python` or `py` instead of `python3`. `doctor`
+downloads nothing. It creates the cache folder if needed and checks that it can
+write there. Fix every line marked `FAIL`; `WARN`
 lines are optional features.
 
 ### 5. Install the skill in your agent
@@ -140,7 +141,7 @@ foreach ($d in "$HOME\.claude\skills", "$HOME\.codex\skills") {
 }
 ```
 
-Use only the line for your agent if you have just one. Start a new agent
+If you use only one agent, remove the other folder from the first line. Start a new agent
 session afterwards.
 
 ### 6. Use it
