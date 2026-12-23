@@ -12,3 +12,4 @@ __pycache__/
 *.m4v
 *.avi
 !tests/fixtures/*
+!docs/example/order-import.mp4
